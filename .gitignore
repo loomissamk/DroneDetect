@@ -1,0 +1,6 @@
+__pycache__/
+*.pyc
+temp_iq.raw
+signal_log.csv
+training_log.txt
+running_model.pt

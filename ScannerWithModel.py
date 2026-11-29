@@ -44,7 +44,7 @@ device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
 
 # ===================== LABELS =======================
 # We removed "non-drone" from the UI list (7 classes total).
-drone_labels = ["DJI", "FutabaT14", "FutabaT7", "Graupner", "Taranis", "Turnigy", "Noise"]
+drone_labels = ["DJI", "FutabaT14", "FutabaT7", "Graupner", "Noise", "Taranis", "Turnigy"]
 # In the old 8-class checkpoint, "non-drone" was the last index (7).
 NON_DRONE_IDX_IN_OLD = 7
 
@@ -133,20 +133,46 @@ def load_checkpoint_as_state_dict(path: str, map_location):
         return obj
     raise RuntimeError("Checkpoint is neither a Module nor a tensor state_dict.")
 
-# Build model with 8 outputs to match the checkpoint, then slice at inference.
-model = EnhancedTemporalModel(num_classes=8).to(device)
+# Build the model to MATCH the checkpoint instead of assuming an output count.
+# The shipped checkpoint (best_model.pt) has a 7-output head: fc.3.weight = (7, 128).
+# Assuming 8 outputs made load_state_dict raise a size mismatch and the scanner
+# crashed before it could classify anything.
+def infer_num_classes(state_dict) -> int:
+    candidates = []
+    for key, value in state_dict.items():
+        if key.startswith("fc.") and hasattr(value, "shape") and value.ndim == 2:
+            candidates.append((key, value.shape[0]))
+    if not candidates:
+        raise RuntimeError(
+            "could not infer class count from checkpoint: no fc.* weight matrix found"
+        )
+    # The classifier head is the last linear layer.
+    key, count = candidates[-1]
+    return int(count)
+
+
+NUM_CLASSES = infer_num_classes(load_checkpoint_as_state_dict(MODEL_PATH, device))
+model = EnhancedTemporalModel(num_classes=NUM_CLASSES).to(device)
 state_dict = load_checkpoint_as_state_dict(MODEL_PATH, device)
 missing, unexpected = model.load_state_dict(state_dict, strict=False)
-print(f"[loader] Missing keys: {sorted(missing)}")
-print(f"[loader] Unexpected keys: {sorted(unexpected)}")
+if missing or unexpected:
+    print(f"[loader] WARNING missing keys: {sorted(missing)}")
+    print(f"[loader] WARNING unexpected keys: {sorted(unexpected)}")
+print(f"[loader] checkpoint output head: {NUM_CLASSES} classes")
 model.eval()
 
+if len(drone_labels) != NUM_CLASSES:
+    raise RuntimeError(
+        f"label list has {len(drone_labels)} entries but the checkpoint head has "
+        f"{NUM_CLASSES} outputs; refusing to display labels that do not match the model"
+    )
+
+
 def drop_non_drone(logits: torch.Tensor, drop_idx: int = NON_DRONE_IDX_IN_OLD) -> torch.Tensor:
-    """Remove the 'non-drone' column from 8-logit output -> 7-logit output."""
-    # logits: [B, 8]  -> returns [B, 7]
-    if logits.shape[1] != 8:
-        return logits  # if you later swap to a true 7-class head, no-op
-    return torch.cat([logits[:, :drop_idx], logits[:, drop_idx+1:]], dim=1)
+    """Remove the non-drone column, only if the checkpoint actually has that many outputs."""
+    if logits.shape[1] <= drop_idx:
+        return logits  # checkpoint has no index `drop_idx`; nothing to drop
+    return torch.cat([logits[:, :drop_idx], logits[:, drop_idx + 1:]], dim=1)
 
 # =================== RUNTIME SIZES ==================
 SAMPLES = int(SAMPLE_RATE * RECORD_SECS)   # complex samples (I+Q per sample)

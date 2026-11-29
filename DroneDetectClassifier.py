@@ -2,7 +2,9 @@ import os
 import torch
 import torch.nn as nn
 import numpy as np
-from torch.utils.data import DataLoader, Dataset, random_split, WeightedRandomSampler
+from torch.utils.data import (
+    DataLoader, Dataset, Subset, random_split, WeightedRandomSampler,
+)
 from torch.optim import AdamW
 from torch.optim.lr_scheduler import ReduceLROnPlateau
 from sklearn.metrics import confusion_matrix, classification_report
@@ -17,7 +19,13 @@ device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
 # Dataset class
 class DroneDataset(Dataset):
     def __init__(self, data_dir, num_classes=7, training=False):
-        self.data_files = [os.path.join(data_dir, f) for f in os.listdir(data_dir) if f.endswith(".pt")]
+        # os.listdir returns entries in arbitrary order. Sorting is required or the
+        # sample order, and therefore the 80/20 split, differs between machines.
+        self.data_files = [
+            os.path.join(data_dir, f)
+            for f in sorted(os.listdir(data_dir))
+            if f.endswith(".pt")
+        ]
         self.num_classes = num_classes
         self.training = training
         if not self.data_files:
@@ -30,9 +38,10 @@ class DroneDataset(Dataset):
         file_path = self.data_files[idx]
         data = validate_data(file_path)
         if data is None:
-            placeholder_signal = torch.zeros((2, 1048576), dtype=torch.float32)
-            placeholder_label = torch.tensor(0, dtype=torch.long)
-            return placeholder_signal, placeholder_label
+            # A corrupt sample must never be replaced with a synthetic all-zero
+            # signal labelled class 0. That invented training data and invented
+            # validation data, and inflated the measured accuracy of class 0.
+            raise ValueError(f"corrupt or unreadable sample, refusing to substitute: {file_path}")
 
         iq_signal = torch.tensor(data["x_iq"], dtype=torch.float32)
         label = torch.tensor(data["y"], dtype=torch.long)
@@ -197,15 +206,39 @@ def train_and_evaluate(model, train_loader, val_loader, num_classes, num_epochs=
 
 # Main function
 def main():
-    data_dir = "/home/batman/Desktop/drone_rf_data/drone_RF_data"
+    data_dir = os.environ.get("DRONE_RF_DATA_DIR", "/home/batman/Desktop/drone_rf_data/drone_RF_data")
     num_classes = 7
 
-    dataset = DroneDataset(data_dir, num_classes, training=True)
-    train_size = int(0.8 * len(dataset))
-    val_size = len(dataset) - train_size
-    train_data, val_data = random_split(dataset, [train_size, val_size])
+    if not os.path.isdir(data_dir):
+        raise SystemExit(
+            f"data directory does not exist: {data_dir}\n"
+            "Set DRONE_RF_DATA_DIR to the directory of per-sample .pt files."
+        )
 
-    log_class_distribution(dataset, num_classes)
+    # The split, sampler and augmentation RNG must be seeded or the reported
+    # accuracy cannot be reproduced or compared between runs.
+    seed = int(os.environ.get("SEED", "1337"))
+    torch.manual_seed(seed)
+    np.random.seed(seed)
+    generator = torch.Generator().manual_seed(seed)
+
+    # Augmentation is applied per-subset, not to the whole dataset. Previously
+    # training=True was set on the single dataset that also produced the
+    # validation split, so validation samples were augmented as well.
+    train_set = DroneDataset(data_dir, num_classes, training=True)
+    val_set = DroneDataset(data_dir, num_classes, training=False)
+
+    total = len(train_set)
+    train_size = int(0.8 * total)
+    val_size = total - train_size
+    train_data, val_data = random_split(
+        train_set, [train_size, val_size], generator=generator
+    )
+    # Validation must never augment: rebuild the validation view against the
+    # non-augmenting dataset with the same indices.
+    val_data = Subset(val_set, val_data.indices)
+
+    log_class_distribution(train_data, num_classes)
 
     train_sampler = create_weighted_sampler(train_data, num_classes)
     train_loader = DataLoader(train_data, sampler=train_sampler, batch_size=8)
