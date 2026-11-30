@@ -5,6 +5,7 @@
 import os
 import sys
 import csv
+import hashlib
 import subprocess
 from datetime import datetime, timezone
 from collections import deque
@@ -43,10 +44,20 @@ TOPK_TO_LOG    = 2      # how many top classes to log/display
 device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
 
 # ===================== LABELS =======================
-# We removed "non-drone" from the UI list (7 classes total).
-drone_labels = ["DJI", "FutabaT14", "FutabaT7", "Graupner", "Noise", "Taranis", "Turnigy"]
-# In the old 8-class checkpoint, "non-drone" was the last index (7).
-NON_DRONE_IDX_IN_OLD = 7
+# Single source of truth. This file previously carried its own label array and
+# had index 4 as "Taranis" instead of "Noise", so every background rejection was
+# displayed as a Taranis detection. Do not reintroduce a local label array.
+from class_ontology import (  # noqa: E402
+    CLASS_ONTOLOGY,
+    ONTOLOGY_ID,
+    ONTOLOGY_VERSION,
+    UNKNOWN_CLASS_NAME,
+    bind_checkpoint,
+    labels as ontology_labels,
+    report_label,
+)
+
+drone_labels = ontology_labels(CLASS_ONTOLOGY)
 
 # ===================== MODEL ========================
 class EnhancedTemporalModel(nn.Module):
@@ -133,50 +144,68 @@ def load_checkpoint_as_state_dict(path: str, map_location):
         return obj
     raise RuntimeError("Checkpoint is neither a Module nor a tensor state_dict.")
 
-# Build the model to MATCH the checkpoint instead of assuming an output count.
-# The shipped checkpoint (best_model.pt) has a 7-output head: fc.3.weight = (7, 128).
-# Assuming 8 outputs made load_state_dict raise a size mismatch and the scanner
-# crashed before it could classify anything.
-def infer_num_classes(state_dict) -> int:
-    candidates = []
-    for key, value in state_dict.items():
-        if key.startswith("fc.") and hasattr(value, "shape") and value.ndim == 2:
-            candidates.append((key, value.shape[0]))
-    if not candidates:
-        raise RuntimeError(
-            "could not infer class count from checkpoint: no fc.* weight matrix found"
-        )
-    # The classifier head is the last linear layer.
-    key, count = candidates[-1]
-    return int(count)
+# Build the model to MATCH the checkpoint and bind it to the class ontology.
+# Two failure modes are refused rather than guessed:
+#   - a head width that does not match the ontology (an 8-output checkpoint used
+#     to have column 7 silently deleted, shifting every label by one);
+#   - a checkpoint that declares its own labels which contradict the ontology.
+def sha256_file(path: str) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
 
 
-NUM_CLASSES = infer_num_classes(load_checkpoint_as_state_dict(MODEL_PATH, device))
+_STATE_DICT = load_checkpoint_as_state_dict(MODEL_PATH, device)
+_CHECKPOINT_SHA = sha256_file(MODEL_PATH)
+_declared = None
+try:
+    _raw = torch.load(MODEL_PATH, map_location=device, weights_only=True)
+    if isinstance(_raw, dict):
+        _declared = {k: _raw[k] for k in ("class_names", "labels", "ontology_id") if k in _raw}
+except Exception:
+    _declared = None
+
+BINDING = bind_checkpoint(
+    _STATE_DICT,
+    CLASS_ONTOLOGY,
+    checkpoint_sha256=_CHECKPOINT_SHA,
+    checkpoint_path=MODEL_PATH,
+    declared=_declared,
+)
+NUM_CLASSES = BINDING["num_classes"]
+drone_labels = BINDING["labels"]
+
 model = EnhancedTemporalModel(num_classes=NUM_CLASSES).to(device)
-state_dict = load_checkpoint_as_state_dict(MODEL_PATH, device)
-missing, unexpected = model.load_state_dict(state_dict, strict=False)
+missing, unexpected = model.load_state_dict(_STATE_DICT, strict=False)
 if missing or unexpected:
-    print(f"[loader] WARNING missing keys: {sorted(missing)}")
-    print(f"[loader] WARNING unexpected keys: {sorted(unexpected)}")
-print(f"[loader] checkpoint output head: {NUM_CLASSES} classes")
+    raise RuntimeError(
+        f"checkpoint {MODEL_PATH} does not match EnhancedTemporalModel: "
+        f"missing={sorted(missing)} unexpected={sorted(unexpected)}. "
+        "Refusing to run a partially loaded classifier."
+    )
+print(
+    f"[loader] {MODEL_PATH} sha256={_CHECKPOINT_SHA} "
+    f"head={BINDING['head_key']} classes={NUM_CLASSES} "
+    f"ontology={ONTOLOGY_ID} v{ONTOLOGY_VERSION}"
+)
 model.eval()
 
-if len(drone_labels) != NUM_CLASSES:
-    raise RuntimeError(
-        f"label list has {len(drone_labels)} entries but the checkpoint head has "
-        f"{NUM_CLASSES} outputs; refusing to display labels that do not match the model"
-    )
-
-
-def drop_non_drone(logits: torch.Tensor, drop_idx: int = NON_DRONE_IDX_IN_OLD) -> torch.Tensor:
-    """Remove the non-drone column, only if the checkpoint actually has that many outputs."""
-    if logits.shape[1] <= drop_idx:
-        return logits  # checkpoint has no index `drop_idx`; nothing to drop
-    return torch.cat([logits[:, :drop_idx], logits[:, drop_idx + 1:]], dim=1)
-
 # =================== RUNTIME SIZES ==================
-SAMPLES = int(SAMPLE_RATE * RECORD_SECS)   # complex samples (I+Q per sample)
-# Note: hackrf_transfer -n expects number of *complex* samples, not bytes.
+# Capture length and model input length are DIFFERENT numbers and were previously
+# conflated. Measured: `hackrf_transfer -n N` writes 2N bytes, i.e. N complex
+# samples. With SAMPLE_RATE=20e6 and RECORD_SECS=0.2 the capture is 4,000,000
+# complex samples, while the model input cap is 1,048,576 -- the old code silently
+# discarded 2,951,424 samples (73.8% of the capture).
+#
+# The dataset's own samples are 16,384 complex samples long
+# (data/kaggle_drone_rf/dataset.pt: x_iq shape (98705, 2, 16384)), so 1,048,576
+# is not a trained-on window either: inference saw 64x more samples than training.
+# MODEL_INPUT_SAMPLES is now explicit and configurable rather than a magic number.
+CAPTURE_SAMPLES = int(SAMPLE_RATE * RECORD_SECS)      # 4,000,000 complex samples
+MODEL_INPUT_SAMPLES = int(os.environ.get("MODEL_INPUT_SAMPLES", "1048576"))
+DATASET_SAMPLE_LEN = 16384
 
 # ===================== UI/Plot ======================
 class PlotCanvas(FigureCanvas):
@@ -247,8 +276,9 @@ class SignalScanner(QtCore.QThread):
         with open(CSV_LOG_FILE, 'w', newline='') as log_file:
             writer = csv.writer(log_file)
             writer.writerow([
-                "Timestamp","Frequency (Hz)","Power (dB)","Detected",
-                "PredClassIdx","PredLabel","Top1Prob","Top2Prob"
+                "Timestamp", "Frequency (Hz)", "Power (dB)", "Detected",
+                "PredClassIdx", "PredLabel", "Top1Prob", "Top2Prob",
+                "CapturedComplexSamples", "ModelInputSamples", "DiscardedSamples",
             ])
 
             while self.running:
@@ -273,13 +303,23 @@ class SignalScanner(QtCore.QThread):
                 label = ""
                 p1 = 0.0
                 p2 = 0.0
+                n_capture = 0
+                n_used = 0
+                n_dropped = 0
 
                 if detected and freq != self.last_freq_displayed:
                     with torch.no_grad():
-                        # Cap to 1,048,576 samples for consistent model input
-                        re = iq.real[:1048576]
-                        im = iq.imag[:1048576]
-                        if re.size == 0 or im.size == 0:
+                        # Explicit, reported windowing. The capture is
+                        # CAPTURE_SAMPLES complex samples; the model sees at most
+                        # MODEL_INPUT_SAMPLES. The previous code discarded the rest
+                        # silently. Window start is reported so an operator knows
+                        # which slice of the capture a classification describes.
+                        n_capture = int(iq.size)
+                        re = iq.real[:MODEL_INPUT_SAMPLES]
+                        im = iq.imag[:MODEL_INPUT_SAMPLES]
+                        n_used = int(re.size)
+                        n_dropped = n_capture - n_used
+                        if n_used == 0:
                             # fall through to logging
                             pass
                         else:
@@ -287,10 +327,11 @@ class SignalScanner(QtCore.QThread):
                                 np.stack((re, im)), dtype=torch.float32
                             ).unsqueeze(0).to(device)
 
-                            logits8 = model(tensor)            # [B, 8] from checkpoint head
-                            logits7 = drop_non_drone(logits8)  # [B, 7]; remove 'non-drone'
+                            # The checkpoint head is bound to the ontology at load
+                            # time; no logit column is dropped, so no label shifts.
+                            logits = model(tensor)
 
-                            probs = F.softmax(logits7, dim=1)           # [B, 7]
+                            probs = F.softmax(logits, dim=1)
                             topk_prob, topk_idx = torch.topk(
                                 probs, k=min(TOPK_TO_LOG, probs.shape[1]), dim=1
                             )
@@ -302,15 +343,16 @@ class SignalScanner(QtCore.QThread):
                             # Gate: only "confirm" if confident and well-separated from #2
                             if p1 >= CONFIDENCE_MIN and (p1 - p2) >= MARGIN_MIN:
                                 predicted_class = c1
-                                label = drone_labels[c1]
+                                label = report_label(c1)
                             else:
                                 predicted_class = -1
-                                label = "Uncertain/Unknown"
+                                label = UNKNOWN_CLASS_NAME
 
-                    # UI update
                     self.status_update.emit(
                         f"Signal @ {freq/1e6:.2f} MHz | Power: {power:.2f} dB | "
-                        f"Class: {label} | p1={p1:.2f} p2={p2:.2f}"
+                        f"Class: {label} | p1={p1:.2f} p2={p2:.2f} | "
+                        f"capture {n_capture} samples -> model {n_used} "
+                        f"(discarded {n_dropped})"
                     )
                     self.canvas.update_plot(iq, freq)
                     self.last_freq_displayed = freq
@@ -318,7 +360,8 @@ class SignalScanner(QtCore.QThread):
                 writer.writerow([
                     timestamp, int(freq), round(power, 2), "Yes" if detected else "No",
                     predicted_class, (label if predicted_class != -1 else ""),
-                    round(p1, 4), round(p2, 4)
+                    round(p1, 4), round(p2, 4),
+                    n_capture, n_used, n_dropped,
                 ])
                 log_file.flush()
 

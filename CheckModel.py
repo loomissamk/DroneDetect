@@ -2,7 +2,7 @@
 # CheckModel.py
 # Verify loading of a PyTorch model checkpoint with architecture changes.
 
-import math, pickle, torch
+import math, pickle, os, sys, torch
 import torch.nn as nn
 from torch.nn.modules.container import Sequential, ModuleList
 from torch.nn.modules.conv import Conv1d, Conv2d
@@ -14,11 +14,29 @@ from torch.nn.modules.dropout import Dropout
 from torch.nn.modules.transformer import TransformerEncoder, TransformerEncoderLayer
 from torch.nn.parameter import Parameter
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from class_ontology import (
+    ONTOLOGY_ID,
+    ONTOLOGY_VERSION,
+    IncompatibleModelError,
+    bind_checkpoint,
+    labels as ontology_labels,
+)
+
 MODEL_PATH = "best_model.pt"
 DEVICE = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
 
-# Labels: 7 classes (non-drone removed)
-drone_labels = ["DJI", "FutabaT14", "FutabaT7", "Graupner", "Noise", "Taranis", "Turnigy"]
+
+def sha256_file(path):
+    import hashlib
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+# Labels come from the canonical class ontology; do not maintain a local array.
+drone_labels = ontology_labels()
 
 # ---- Stubs for old pickled classes ----
 class OptimizedTemporalModel(nn.Module):
@@ -183,7 +201,20 @@ def main():
         print("Note: stride/padding, dropout, nhead, and batch_first are not in the state_dict.")
         print("=====================================")
 
-    n_out = guess_num_classes_from_state_dict(sd)
+    try:
+        binding = bind_checkpoint(
+            sd,
+            checkpoint_path=MODEL_PATH,
+            checkpoint_sha256=sha256_file(MODEL_PATH),
+        )
+    except IncompatibleModelError as exc:
+        print(f"[FATAL] {exc}")
+        return 1
+    n_out = binding["num_classes"]
+    print(
+        f"[info] ontology binding: {binding['ontology_id']} v{binding['ontology_version']} "
+        f"head={binding['head_key']} classes={n_out}"
+    )
     print(f"[info] Building EnhancedTemporalModel(num_classes={n_out}) on {DEVICE}")
     model = EnhancedTemporalModel(n_out).to(DEVICE)
     missing, unexpected = model.load_state_dict(sd, strict=False)
@@ -204,10 +235,14 @@ def main():
     print(f"Device: {DEVICE}")
     print(f"Checkpoint classes: {n_out}")
     print(f"Active labels (UI): {drone_labels}")
+    print(f"Ontology: {ONTOLOGY_ID} v{ONTOLOGY_VERSION}")
     if n_out != len(drone_labels):
-        print("[warn] Output classes != label list length. We removed 'non-drone'; "
-              "ensure your old checkpoint was trained on exactly these 7 labels.")
+        # Unreachable: bind_checkpoint() already refused this checkpoint.
+        print("[FATAL] label ontology does not match the checkpoint head; "
+              "this should have been rejected by bind_checkpoint()")
+        return 1
     print("=================================")
+    return 0
 
 if __name__ == "__main__":
     main()

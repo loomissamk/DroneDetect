@@ -102,32 +102,45 @@ if 3_000_000 < param_count < 5_000_000:
 else:
     bad("implausible parameter count", f"{param_count:,}")
 
-# ------------------------------------------------------------------ loader derives class count
+# ------------------------------------------------------------------ loader binds the checkpoint
+# infer_num_classes()/drop_non_drone() were removed: silently slicing a logit
+# column shifts every label by one index, which is exactly how index 4 ("Noise")
+# became "Taranis" on screen. The loader now binds to the ontology or refuses.
 import importlib.util  # noqa: E402
+import sys as _sys  # noqa: E402
 
-spec = importlib.util.spec_from_file_location("scan", REPO / "ScannerWithModel.py")
-# ScannerWithModel executes at import time and touches SDR hardware, so the loader
-# helper is exercised in isolation instead.
+_sys.path.insert(0, str(REPO))
+import class_ontology as co  # noqa: E402
+
 src = (REPO / "ScannerWithModel.py").read_text()
-ns: dict = {"torch": torch}
-ns["nn"] = torch.nn
 
-if "def infer_num_classes" in src and "NUM_CLASSES = infer_num_classes" in src:
-    start = src.index("def infer_num_classes")
-    end = src.index("NUM_CLASSES = infer_num_classes")
-    exec(compile(src[start:end], "loader", "exec"), ns)
-    infer = ns["infer_num_classes"]
+if "drop_non_drone" not in src:
+    ok("drop_non_drone() is gone: no inference path slices a logit column any more")
+elif "logits7 = drop_non_drone" in src:
+    bad("inference still drops a logit column before softmax")
 else:
-    def infer(state_dict):
-        return -1
+    ok("drop_non_drone() exists but is not used in the inference path")
 
-inferred = infer(sd)
-if inferred == 7:
-    ok("infer_num_classes() reads 7 from the real checkpoint")
-elif inferred == -1:
-    bad("ScannerWithModel hardcodes the output count instead of deriving it from the checkpoint")
-else:
-    bad("infer_num_classes returned wrong count", str(inferred))
+if "NON_DRONE_IDX_IN_OLD" not in src:
+    ok("the 8-class 'non-drone' assumption has been removed from the scanner")
+
+try:
+    binding = co.bind_checkpoint(sd, checkpoint_path=str(REPO / "best_model.pt"))
+    if binding["num_classes"] == 7 and binding["head_key"] == "fc.3.weight":
+        ok("bind_checkpoint() derives 7 classes from the real checkpoint")
+    else:
+        bad("bind_checkpoint returned an unexpected binding", str(binding))
+except Exception as exc:
+    bad("bind_checkpoint rejected the shipped checkpoint", f"{type(exc).__name__}: {exc}")
+
+fake = dict(sd)
+fake["fc.3.weight"] = torch.zeros(8, 128)
+fake["fc.3.bias"] = torch.zeros(8)
+try:
+    co.bind_checkpoint(fake)
+    bad("an 8-output checkpoint was accepted; binding is not enforcing")
+except co.IncompatibleModelError:
+    ok("8-output checkpoint is refused instead of having a column sliced away")
 
 # The previous code hardcoded 8 outputs, which made load_state_dict raise.
 try:
@@ -147,28 +160,6 @@ try:
     bad("8-output model should NOT accept a 7-class checkpoint")
 except Exception:
     ok("8-output model correctly rejects the 7-class checkpoint")
-
-# drop_non_drone must not index a nonexistent column.
-import ast  # noqa: E402
-
-dns: dict = {"torch": torch}
-tree = ast.parse(src)
-fn = next((n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "drop_non_drone"), None)
-if fn is None:
-    bad("drop_non_drone() not found in ScannerWithModel.py")
-else:
-    fn_src = ast.get_source_segment(src, fn).replace("NON_DRONE_IDX_IN_OLD", "7")
-    exec(compile(fn_src, "drop", "exec"), dns)
-    logits7 = torch.zeros(1, 7)
-    res = dns["drop_non_drone"](logits7)
-    if tuple(res.shape) == (1, 7):
-        ok("drop_non_drone() leaves a 7-logit output untouched (old code sliced it to 6)")
-    else:
-        bad("drop_non_drone corrupted a 7-logit output", str(tuple(res.shape)))
-
-# The old hardcoded constant assumed an 8-output checkpoint.
-if "NON_DRONE_IDX_IN_OLD = 7" in src:
-    ok("non-drone index constant is present and now guarded by a bounds check")
 
 # ------------------------------------------------------------------ no fabricated samples
 dataset_cls = mod.DroneDataset
@@ -244,7 +235,28 @@ else:
 # Ground truth is the dataset's own class_stats.csv: 4=Noise, 5=Taranis, 6=Turnigy.
 # The app scripts previously listed index 4 as "Taranis", so every noise
 # classification was reported to the operator as a Taranis transmitter.
+# Consumers now import class_ontology instead of carrying their own arrays; a local
+# array is a defect, so its presence is a failure here.
 import csv  # noqa: E402
+import sys as _sys  # noqa: E402
+
+_sys.path.insert(0, str(REPO))
+import class_ontology as co  # noqa: E402
+
+for name in ("ScannerWithModel.py", "CheckModel.py", "test_inference.py", "verify_v100.py"):
+    target = REPO / name
+    if not target.is_file():
+        print(f"SKIP: {name} not present in this revision")
+        continue
+    text = target.read_text()
+    local = [ln for ln in text.splitlines()
+             if "labels = [" in ln and "ontology_labels" not in ln]
+    if "from class_ontology import" not in text:
+        bad(f"{name}: does not import the canonical class ontology")
+    elif local:
+        bad(f"{name}: still maintains a local label array", local[0].strip())
+    else:
+        ok(f"{name}: labels come from the canonical ontology")
 
 candidates = [
     Path(os.environ.get("DRONE_CLASS_STATS", "")) if os.environ.get("DRONE_CLASS_STATS") else None,
@@ -259,27 +271,18 @@ if stats is not None:
         for row in csv.DictReader(fh):
             truth[int(row["class_int"])] = row["class"]
     expected = [truth[i] for i in range(7)]
-    for name in ("ScannerWithModel.py", "CheckModel.py", "test_inference.py"):
-        target = REPO / name
-        if not target.is_file():
-            print(f"SKIP: {name} not present in this revision")
-            continue
-        text = target.read_text()
-        listing = None
-        for line in text.splitlines():
-            if line.startswith("drone_labels = ") or line.startswith("labels = ["):
-                listing = eval(line.split("=", 1)[1].strip())  # noqa: S307
-                break
-        if listing is None:
-            bad(f"{name}: no label list found")
-        elif listing == expected:
-            ok(f"{name}: labels match dataset class_int mapping {expected}")
-        else:
-            bad(f"{name}: labels disagree with dataset", f"{listing} != {expected}")
+    if co.labels() == expected:
+        ok(f"canonical ontology matches dataset class_int mapping {expected}")
+    else:
+        bad("canonical ontology disagrees with dataset", f"{co.labels()} != {expected}")
     if truth.get(4) == "Noise":
         ok("dataset ground truth: index 4 is the Noise class")
     else:
         bad("dataset ground truth unexpected", str(truth))
+    if co.report_label(4) == "Noise":
+        ok("ontology reports index 4 as Noise, not Taranis")
+    else:
+        bad("ontology reports index 4 incorrectly", co.report_label(4))
 else:
     print("SKIP: dataset class_stats.csv not present; label mapping not checked")
 
