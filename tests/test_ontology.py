@@ -293,18 +293,104 @@ if "CAPTURE_SAMPLES" in src and "MODEL_INPUT_SAMPLES" in src:
 else:
     bad("scanner does not separate capture length from model input length")
 
-if "DATASET_SAMPLE_LEN = 16384" in src:
-    ok("scanner records the dataset's own sample length (16,384)")
+if "DATASET_SAMPLE_LEN" in src and "signal_policy.TRAIN_WINDOW_SAMPLES" in src:
+    ok("scanner takes its window length from the measured training window")
 else:
-    bad("scanner does not record the dataset sample length")
+    bad("scanner does not take its window length from the training window")
 
-for token in ("CapturedComplexSamples", "ModelInputSamples", "DiscardedSamples"):
-    if token in src:
-        pass
-    else:
-        bad(f"scanner log is missing capture column {token}")
+# The deployed defect was a 1,048,576-sample model input against a 16,384-sample
+# training window. If that number comes back, the input policy was lost.
+if "MODEL_INPUT_SAMPLES = int(os.environ.get(\"MODEL_INPUT_SAMPLES\", \"1048576\"))" in src:
+    bad("scanner feeds a 1,048,576-sample window again (training window is 16,384)")
 else:
-    ok("scanner logs captured / used / discarded sample counts")
+    ok("scanner no longer feeds an out-of-distribution 1,048,576-sample window")
+
+import re as _re
+
+if _re.search(r"^\s*THRESHOLD_DB\s*=", src, _re.M):
+    bad("scanner still gates on a fixed THRESHOLD_DB constant")
+else:
+    ok("scanner gates on the measured noise floor of the capture, not a fixed -50 dB")
+
+if _re.search(r"^\s*SAMPLE_RATE\s*=\s*14e6", src, _re.M):
+    ok("scanner captures at the 14 MHz rate the checkpoint was trained on")
+else:
+    bad("scanner is not capturing at the training sample rate")
+
+_missing_cols = [token for token in ("CapturedComplexSamples", "Windows", "NoiseFloor (dB)",
+                                     "WindowsAboveFloor", "UnusedSamples", "WindowMs",
+                                     "InputPolicy")
+                 if token not in src]
+if _missing_cols:
+    for token in _missing_cols:
+        bad(f"scanner log is missing accounting column {token}")
+else:
+    ok("scanner logs captured samples, window count, floor, windows above floor, "
+       "unused samples and the policy id")
+
+if "DETECTION_MARGIN_DB" in src and "noise_floor_db" in src:
+    ok("scanner reports the noise floor each detection judgement was made against")
+else:
+    bad("scanner does not report the noise floor behind its detection judgement")
+
+if "signal_policy" in src and "classify_capture" in src:
+    ok("scanner routes inference through the measured input policy")
+else:
+    bad("scanner does not route inference through the input policy")
+
+# ---------------------------------------------------------------- deployed copies
+# The deployed dashboards live in a different tree and import their OWN copy of
+# signal_policy. A stale copy there produces a 500 at runtime, not a warning. This
+# was a real failure during this work: the deployed copy predated select_windows and
+# notch_dc and every /api/classify call returned 500.
+def _find_work_tree() -> Path | None:
+    """Locate the deployed tree in either layout: a sibling directory on the host, or
+    the container mount used by the documented test commands."""
+    candidates = [REPO.parent / "DroneDetect-work", Path("/w")]
+    env = os.environ.get("DD_WORK")
+    if env:
+        candidates.insert(0, Path(env))
+    for c in candidates:
+        if (c / "drone_dashboard.py").exists() and (c / "signal_policy.py").exists():
+            return c
+    return None
+
+_WORK = _find_work_tree()
+if _WORK is not None:
+    _dev = REPO / "signal_policy.py"
+    _dep = _WORK / "signal_policy.py"
+    if not _dep.exists():
+        bad("deployed tree has no signal_policy.py; dashboards cannot apply the input policy")
+    elif _dev.read_bytes() != _dep.read_bytes():
+        bad("deployed signal_policy.py differs from the development copy",
+            f"{_dep} vs {_dev}")
+    else:
+        ok("deployed signal_policy.py is byte-identical to the development copy")
+
+    for dep_name in ("drone_dashboard.py", "drone_full_dashboard.py"):
+        dep = _WORK / dep_name
+        if not dep.exists():
+            continue
+        src = dep.read_text()
+        for token, why in (("signal_policy.select_windows", "uses the measured window-selection rule"),
+                           ("prepare_capture", "routes inference through the input policy"),
+                           ("aggregate_probabilities", "pools per-window probabilities"),
+                           ("BASEBAND_FILTER_HZ", "sets the capture-side filter width")):
+            if token not in src:
+                bad(f"{dep_name} does not {why}")
+        # Comments may name the old constants to explain why they are gone; only a
+        # live assignment is a defect.
+        if _re.search(r"^\s*THRESHOLD_DB\s*=", src, _re.M):
+            bad(f"{dep_name} still defines a fixed THRESHOLD_DB gate")
+        if not _re.search(r"^\s*SAMPLE_RATE\s*=\s*(14_000_000|14e6)\b", src, _re.M):
+            bad(f"{dep_name} does not capture at the 14 MHz training sample rate")
+        if _re.search(r"MAX_SAMPLES\s*=\s*1048576", src):
+            bad(f"{dep_name} still feeds a 1,048,576-sample model input")
+        if "-b" not in src or "BASEBAND_FILTER_HZ" not in src.split("hackrf_transfer")[1]:
+            bad(f"{dep_name} captures without setting the baseband filter width")
+else:
+    print("  SKIP  deployed tree not found (looked for a DroneDetect-work sibling, "
+          "/w, or $DD_WORK); deployed-copy drift not checked")
 
 # Hardware probe, when the SDR is present. Never fabricated: if hackrf_transfer is
 # unavailable the test says so instead of asserting a number.

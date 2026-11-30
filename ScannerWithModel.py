@@ -27,17 +27,49 @@ import torch.serialization as tser
 DEFAULT_START_FREQ = 10e6
 DEFAULT_END_FREQ   = 6e9
 STEP_SIZE          = 1e6
-SAMPLE_RATE        = 20e6
+
+# Capture at the rate the checkpoint was trained on. The training data is 14 MHz
+# captures (see signal_policy.py and PROJECT_DRONEDETECT.md); this file previously
+# sampled at 20e6, so every 16,384-sample window covered 0.819 ms instead of the
+# 1.170 ms the model had seen. signal_policy can resample 20 -> 14 MHz, and that
+# path measures equivalently, but capturing at the trained rate needs no resampling.
+SAMPLE_RATE        = 14e6
 RECORD_SECS        = 0.2
 GAIN               = 20
-THRESHOLD_DB       = -50
+
+# Baseband filter width, passed explicitly to hackrf_transfer. The filter is a
+# complex I/Q filter, so -b B passes centre +/- B/2. Setting B equal to the sample
+# rate passes exactly the Nyquist band (+/- 7 MHz at 14 MHz) and nothing above it,
+# which is what the upstream 14 MHz captures show. A filter wider than the sample
+# rate would let content above Nyquist alias into the record.
+BASEBAND_FILTER_HZ = int(SAMPLE_RATE)
+
+# Detection gate. THRESHOLD_DB = -50 was compared against a measured receiver noise
+# floor of about -36 dB, so it passed 100.00% of windows and never gated anything --
+# the 4,235 "Taranis" lines needed both that no-op gate and a label array naming
+# index 4 "Taranis" instead of "Noise" (fixed in class_ontology.py). The gate is now
+# relative to the floor of the capture being examined. See signal_policy.py.
+DETECTION_MARGIN_DB = 12.0
+
+# How per-window classifications become one decision for the capture, and how the
+# capture's amplitude is mapped into the training domain. Both were measured against
+# the shipped checkpoint; do not change them without re-running
+# tests/test_signal_policy.py and the evaluation in PROJECT_DRONEDETECT.md.
+#   mean_prob  accuracy 0.6961, background false-positive rate 0.000
+#   max_prob   background false-positive rate 0.731-0.769 (one confident window
+#              overrides every dissenting window) -- rejected, and refused by
+#              signal_policy.prepare_capture for live scanning.
+AGGREGATION    = "mean_prob"
+NORMALIZATION  = "train_rms"
+
 TMP_FILE           = "temp_iq.raw"
 CSV_LOG_FILE       = "signal_log.csv"
 MODEL_PATH         = "best_model.pt"
 
-# Confidence gates for "confirmed" identification
-CONFIDENCE_MIN = 0.90   # require at least 80% top-1 probability
-MARGIN_MIN     = 0.50   # require at least 20% margin over #2
+# Confidence gates for "confirmed" identification. These are applied to the POOLED
+# statistics over all windows of a capture, not to one window.
+CONFIDENCE_MIN = 0.90
+MARGIN_MIN     = 0.50
 TOPK_TO_LOG    = 2      # how many top classes to log/display
 
 # GPU/CPU
@@ -56,6 +88,7 @@ from class_ontology import (  # noqa: E402
     labels as ontology_labels,
     report_label,
 )
+import signal_policy  # noqa: E402
 
 drone_labels = ontology_labels(CLASS_ONTOLOGY)
 
@@ -193,19 +226,71 @@ print(
 model.eval()
 
 # =================== RUNTIME SIZES ==================
-# Capture length and model input length are DIFFERENT numbers and were previously
-# conflated. Measured: `hackrf_transfer -n N` writes 2N bytes, i.e. N complex
-# samples. With SAMPLE_RATE=20e6 and RECORD_SECS=0.2 the capture is 4,000,000
-# complex samples, while the model input cap is 1,048,576 -- the old code silently
-# discarded 2,951,424 samples (73.8% of the capture).
+# The capture length and the model input length are DIFFERENT numbers and were
+# previously conflated. Measured: `hackrf_transfer -n N` writes 2N bytes, i.e. N
+# complex samples, so SAMPLE_RATE * RECORD_SECS is a count of COMPLEX samples.
 #
-# The dataset's own samples are 16,384 complex samples long
-# (data/kaggle_drone_rf/dataset.pt: x_iq shape (98705, 2, 16384)), so 1,048,576
-# is not a trained-on window either: inference saw 64x more samples than training.
-# MODEL_INPUT_SAMPLES is now explicit and configurable rather than a magic number.
-CAPTURE_SAMPLES = int(SAMPLE_RATE * RECORD_SECS)      # 4,000,000 complex samples
-MODEL_INPUT_SAMPLES = int(os.environ.get("MODEL_INPUT_SAMPLES", "1048576"))
-DATASET_SAMPLE_LEN = 16384
+# The model was trained on records of 16,384 complex samples
+# (data/kaggle_drone_rf/dataset.pt: x_iq shape (98705, 2, 16384)) captured at 14 MHz,
+# which is 1.170 ms. The old code took the leading 1,048,576 samples of a 20 MHz
+# capture and fed them as one input: 52.4 ms at 20 MHz against 1.170 ms in training,
+# while discarding 73.8% of the capture. Nothing raised an error, because the network
+# ends in AdaptiveMaxPool1d(64) and accepts any length -- which is exactly why the
+# mismatch survived: it changed the numbers, not the exit code.
+#
+# CAPTURE_SAMPLES / DATASET_SAMPLE_LEN are kept as reported quantities so the log
+# states what was captured, what was classified, and what could not form a window.
+CAPTURE_SAMPLES = int(SAMPLE_RATE * RECORD_SECS)      # complex samples per capture
+DATASET_SAMPLE_LEN = int(signal_policy.TRAIN_WINDOW_SAMPLES)
+MODEL_INPUT_SAMPLES = DATASET_SAMPLE_LEN              # one window is one model input
+WINDOW_PLAN = signal_policy.capture_plan(RECORD_SECS, SAMPLE_RATE)
+CAPTURE_BATCH = int(os.environ.get("CAPTURE_BATCH", "64"))
+
+print(
+    f"[scanner] input policy {signal_policy.POLICY_ID} v{signal_policy.POLICY_VERSION}: "
+    f"{WINDOW_PLAN['capture_complex_samples']} captured -> "
+    f"{WINDOW_PLAN['native_windows']} native {DATASET_SAMPLE_LEN}-sample windows "
+    f"({DATASET_SAMPLE_LEN / SAMPLE_RATE * 1000:.3f} ms) -> "
+    f"{WINDOW_PLAN['unused_samples']} samples cannot form a window"
+)
+
+
+def classify_capture(iq: np.ndarray) -> dict:
+    """Prepare a capture for the model and classify it under the input policy.
+
+    Returns the aggregated decision plus the accounting that belongs in the log line.
+    Every step here replaces a specific measured defect; see signal_policy.py.
+    """
+    prep = signal_policy.prepare_capture(
+        iq,
+        capture_rate_hz=SAMPLE_RATE,
+        aggregation=AGGREGATION,
+        normalization=NORMALIZATION,
+        detection_margin_db=DETECTION_MARGIN_DB,
+    )
+    # select_windows, not the keep_mask: filtering which windows get classified by a
+    # power gate was measured to concentrate the decision on a few artifact-dominated
+    # windows (agreement 0.40, a false Turnigy) instead of pooling all of them
+    # (agreement 0.89-0.90). keep_mask is still reported as an energy judgement.
+    selected, n_selected = signal_policy.select_windows(prep)
+
+    probs = []
+    with torch.no_grad():
+        for i in range(0, n_selected, CAPTURE_BATCH):
+            chunk = torch.from_numpy(np.ascontiguousarray(selected[i:i + CAPTURE_BATCH]))
+            probs.append(torch.softmax(model(chunk.to(device)), dim=1).cpu().numpy())
+    decision = signal_policy.aggregate_probabilities(
+        np.concatenate(probs), aggregation=AGGREGATION, num_classes=NUM_CLASSES
+    )
+    confirmed = signal_policy.confirm(decision, CONFIDENCE_MIN, MARGIN_MIN)
+    return {
+        "decision": decision,
+        "confirmed": confirmed,
+        "record": prep["record"],
+        "noise_floor_db": prep["noise_floor_db"],
+        "windows_selected": n_selected,
+        "windows_total": int(prep["record"]["windows"]),
+    }
 
 # ===================== UI/Plot ======================
 class PlotCanvas(FigureCanvas):
@@ -276,9 +361,11 @@ class SignalScanner(QtCore.QThread):
         with open(CSV_LOG_FILE, 'w', newline='') as log_file:
             writer = csv.writer(log_file)
             writer.writerow([
-                "Timestamp", "Frequency (Hz)", "Power (dB)", "Detected",
-                "PredClassIdx", "PredLabel", "Top1Prob", "Top2Prob",
-                "CapturedComplexSamples", "ModelInputSamples", "DiscardedSamples",
+                "Timestamp", "Frequency (Hz)", "Power (dB)", "NoiseFloor (dB)",
+                "WindowsAboveFloor", "EnergyAboveFloor", "Detected",
+                "PredClassIdx", "PredLabel", "Top1Prob", "Top2Prob", "WindowAgreement",
+                "CaptureRateHz", "CapturedComplexSamples", "Windows",
+                "WindowSamples", "WindowMs", "UnusedSamples", "InputPolicy",
             ])
 
             while self.running:
@@ -296,83 +383,99 @@ class SignalScanner(QtCore.QThread):
                 if iq is None or len(iq) == 0:
                     continue
 
-                power = 10 * np.log10(np.mean(np.abs(iq)**2) + 1e-12)
-                detected = power > THRESHOLD_DB
                 timestamp = datetime.now(timezone.utc).isoformat()
                 predicted_class = -1
                 label = ""
                 p1 = 0.0
                 p2 = 0.0
-                n_capture = 0
-                n_used = 0
-                n_dropped = 0
+                agreement = 0.0
+                floor_db = float("nan")
+                n_above = 0
+                detected = False
+                rec = {"capture_complex_samples": int(iq.size), "windows": 0,
+                       "unused_samples": 0, "resampled_to_rate_hz": int(SAMPLE_RATE)}
+                try:
+                    result = classify_capture(iq)
+                except signal_policy.SignalPolicyError as exc:
+                    self.status_update.emit(f"Input rejected @ {freq/1e6:.2f} MHz: {exc}")
+                    writer.writerow([
+                        timestamp, int(freq), "", "", "", "No", "No",
+                        -1, "", "", "", "",
+                        int(SAMPLE_RATE), int(iq.size), 0, DATASET_SAMPLE_LEN,
+                        round(DATASET_SAMPLE_LEN / SAMPLE_RATE * 1000, 4), "",
+                        "REJECTED",
+                    ])
+                    log_file.flush()
+                    continue
+
+                rec = result["record"]
+                floor_db = result["noise_floor_db"]
+                decision = result["decision"]
+                # Two different judgements, logged separately. Energy above the floor
+                # means "something is radiating here"; confirmed means the pooled class
+                # statistics support naming it. Collapsing them into one "detection" is
+                # what made dronedetect.log read as 4,235 Taranis sightings (together with the old
+                # label array, which named index 4 "Taranis" instead of "Noise").
+                # The energy judgement counts windows above the floor; it is NOT the
+                # count of windows classified, because classification deliberately
+                # covers every window.
+                n_above = result["record"]["windows_above_floor"]
+                energy_present = n_above > 0
+                detected = result["confirmed"]
+                p1 = decision["p1"]
+                p2 = decision["p2"]
+                agreement = decision["window_agreement"]
+
+                if detected:
+                    predicted_class = decision["class_idx"]
+                    label = report_label(predicted_class)
+                else:
+                    predicted_class = -1
+                    label = UNKNOWN_CLASS_NAME
+
+                power = 10.0 * np.log10(
+                    np.mean(np.abs(iq) ** 2) + 1e-12
+                )
 
                 if detected and freq != self.last_freq_displayed:
-                    with torch.no_grad():
-                        # Explicit, reported windowing. The capture is
-                        # CAPTURE_SAMPLES complex samples; the model sees at most
-                        # MODEL_INPUT_SAMPLES. The previous code discarded the rest
-                        # silently. Window start is reported so an operator knows
-                        # which slice of the capture a classification describes.
-                        n_capture = int(iq.size)
-                        re = iq.real[:MODEL_INPUT_SAMPLES]
-                        im = iq.imag[:MODEL_INPUT_SAMPLES]
-                        n_used = int(re.size)
-                        n_dropped = n_capture - n_used
-                        if n_used == 0:
-                            # fall through to logging
-                            pass
-                        else:
-                            tensor = torch.tensor(
-                                np.stack((re, im)), dtype=torch.float32
-                            ).unsqueeze(0).to(device)
-
-                            # The checkpoint head is bound to the ontology at load
-                            # time; no logit column is dropped, so no label shifts.
-                            logits = model(tensor)
-
-                            probs = F.softmax(logits, dim=1)
-                            topk_prob, topk_idx = torch.topk(
-                                probs, k=min(TOPK_TO_LOG, probs.shape[1]), dim=1
-                            )
-
-                            p1 = float(topk_prob[0, 0].item())
-                            c1 = int(topk_idx[0, 0].item())
-                            p2 = float(topk_prob[0, 1].item()) if topk_prob.size(1) > 1 else 0.0
-
-                            # Gate: only "confirm" if confident and well-separated from #2
-                            if p1 >= CONFIDENCE_MIN and (p1 - p2) >= MARGIN_MIN:
-                                predicted_class = c1
-                                label = report_label(c1)
-                            else:
-                                predicted_class = -1
-                                label = UNKNOWN_CLASS_NAME
-
                     self.status_update.emit(
-                        f"Signal @ {freq/1e6:.2f} MHz | Power: {power:.2f} dB | "
-                        f"Class: {label} | p1={p1:.2f} p2={p2:.2f} | "
-                        f"capture {n_capture} samples -> model {n_used} "
-                        f"(discarded {n_dropped})"
+                        f"Signal @ {freq/1e6:.2f} MHz | Power: {power:.2f} dB "
+                        f"(floor {floor_db:.2f} dB) | Class: {label} | "
+                        f"p1={p1:.2f} p2={p2:.2f} | windows {n_above}/{rec['windows']} "
+                        f"agree {agreement:.2f} | {rec['capture_complex_samples']} samples "
+                        f"-> {rec['windows']} x {DATASET_SAMPLE_LEN} "
+                        f"({DATASET_SAMPLE_LEN / SAMPLE_RATE * 1000:.3f} ms) "
+                        f"[policy {rec['policy_id']} v{rec['policy_version']}]"
                     )
                     self.canvas.update_plot(iq, freq)
                     self.last_freq_displayed = freq
 
                 writer.writerow([
-                    timestamp, int(freq), round(power, 2), "Yes" if detected else "No",
+                    timestamp, int(freq), round(power, 2), round(floor_db, 2), n_above,
+                    "Yes" if energy_present else "No",
+                    "Yes" if detected else "No",
                     predicted_class, (label if predicted_class != -1 else ""),
-                    round(p1, 4), round(p2, 4),
-                    n_capture, n_used, n_dropped,
+                    round(p1, 4), round(p2, 4), round(agreement, 4),
+                    int(SAMPLE_RATE), rec["capture_complex_samples"], rec["windows"],
+                    DATASET_SAMPLE_LEN,
+                    round(DATASET_SAMPLE_LEN / SAMPLE_RATE * 1000, 4),
+                    rec["dropped_partial_samples"],
+                    f"{rec['policy_id']} v{rec['policy_version']}",
                 ])
                 log_file.flush()
 
     def record_iq(self, freq_hz):
-        # -n expects the number of complex samples (I+Q as one sample)
+        # -n is a count of COMPLEX samples (I+Q is one sample); measured: hackrf
+        # -n 1000000 writes exactly 2,000,000 bytes. -b sets the baseband filter
+        # width, which is a complex filter of width B, i.e. centre +/- B/2. Passing
+        # it explicitly keeps content above Nyquist from aliasing into the record.
         samples = int(SAMPLE_RATE * RECORD_SECS)
         cmd = [
             "hackrf_transfer",
             "-r", TMP_FILE,
             "-f", str(int(freq_hz)),
             "-s", str(int(SAMPLE_RATE)),
+            "-b", str(int(BASEBAND_FILTER_HZ)),
             "-g", str(GAIN),
             "-n", str(samples)
         ]
