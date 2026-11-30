@@ -143,29 +143,39 @@ for name in CONSUMERS:
     else:
         ok(f"{name}: uses the canonical ontology, no local label array")
 
-# The deployed dashboard lives in the owner worktree and is the highest-consequence
-# consumer: it is what the operator actually looks at.
-dash = None
-for cand in (WORK / "drone_dashboard.py", Path("/home/bat/DroneDetect-work/drone_dashboard.py")):
-    if cand.is_file():
-        dash = cand
-        break
-if dash is None:
-    print("SKIP: deployed drone_dashboard.py not reachable")
-else:
-    text = dash.read_text()
-    if "from class_ontology import" in text and "drone_labels = ontology_labels(" in text:
-        ok("deployed drone_dashboard.py uses the canonical ontology")
-    else:
-        bad("deployed drone_dashboard.py still hardcodes labels", str(dash))
-    for line in text.splitlines():
-        if line.startswith("drone_labels = ["):
-            bad("deployed dashboard retains a hardcoded label array", line.strip())
+# The deployed dashboards live in the owner worktree and are the highest-consequence
+# consumers: they are what the operator actually looks at.
+DEPLOYED = ["drone_dashboard.py", "drone_full_dashboard.py"]
+for dash_name in DEPLOYED:
+    dash = None
+    for cand in (WORK / dash_name, Path("/home/bat/DroneDetect-work") / dash_name):
+        if cand.is_file():
+            dash = cand
             break
-    if "bind_checkpoint(" in text:
-        ok("deployed dashboard binds its checkpoint to the ontology")
+    if dash is None:
+        print(f"SKIP: deployed {dash_name} not reachable")
+        continue
+    text = dash.read_text()
+    imports_ontology = "from class_ontology import" in text
+    uses_canonical = (
+        "drone_labels = ontology_labels(" in text
+        or "drone_labels = _ontology_labels()" in text
+        or 'drone_labels = BINDING["labels"]' in text
+    )
+    if imports_ontology and uses_canonical:
+        ok(f"deployed {dash_name} uses the canonical ontology")
     else:
-        bad("deployed dashboard does not bind its checkpoint")
+        bad(f"deployed {dash_name} still hardcodes labels", str(dash))
+    hardcoded = [ln.strip() for ln in text.splitlines()
+                 if "labels = [" in ln
+                 and "ontology" not in ln
+                 and not ln.lstrip().startswith("#")]
+    if hardcoded:
+        bad(f"deployed {dash_name} retains a hardcoded label array", hardcoded[0])
+    if "bind_checkpoint(" in text:
+        ok(f"deployed {dash_name} binds its checkpoint to the ontology")
+    else:
+        bad(f"deployed {dash_name} does not bind its checkpoint")
 
 # ---------------------------------------------------------------- checkpoint binding
 def load_checkpoint(path: Path):
