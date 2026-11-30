@@ -1,0 +1,12 @@
+import torch, time, importlib.util
+spec = importlib.util.spec_from_file_location("tv4", "/work/train_v4.py")
+tv4 = importlib.util.module_from_spec(spec); spec.loader.exec_module(tv4)
+dev = torch.device("cuda:0" if torch.cuda.is_available() else "cpu"); print("device:", dev)
+model = tv4.DroneV4(7).to(dev)
+iq = torch.randn(4, 2, 16384, device=dev); sp = torch.randn(4, 2, 128, 128, device=dev)
+t0=time.time(); out = model(iq, sp); print("forward:", tuple(out.shape), round(time.time()-t0,3), "s")
+print("params:", sum(p.numel() for p in model.parameters()))
+print("augmented ok:", tuple(tv4.augment(iq).shape))
+t0=time.time()
+for _ in range(10): model(iq.repeat(16,1,1), sp.repeat(16,1,1,1))
+print("batch64 fwd x10:", round(time.time()-t0,2), "s"); print("SMOKE OK")

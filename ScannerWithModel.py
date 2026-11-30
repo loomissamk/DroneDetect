@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 # ScannerWithModel.py
-# Live IQ signal scanner with drone classification using a PyTorch model.
+# Live IQ signal scanner with multi-brand drone/RC classification (7-class CNN).
+# v3: uses best_model_v3.pt (Kaggle-trained DroneCNN), sweep control, tracking + intercede.
 
 import os
 import sys
@@ -20,7 +21,6 @@ from matplotlib.backends.backend_qt5agg import FigureCanvasQTAgg as FigureCanvas
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-import torch.serialization as tser
 
 # ====================== CONFIG ======================
 DEFAULT_START_FREQ = 10e6
@@ -32,125 +32,60 @@ GAIN               = 20
 THRESHOLD_DB       = -50
 TMP_FILE           = "temp_iq.raw"
 CSV_LOG_FILE       = "signal_log.csv"
-MODEL_PATH         = "best_model.pt"
+TRACK_LOG_FILE     = "tracks.csv"
+MODEL_PATH         = os.environ.get("MODEL_PATH", "best_model_v3.pt")
 
 # Confidence gates for "confirmed" identification
-CONFIDENCE_MIN = 0.90   # require at least 80% top-1 probability
-MARGIN_MIN     = 0.50   # require at least 20% margin over #2
-TOPK_TO_LOG    = 2      # how many top classes to log/display
+CONFIDENCE_MIN = 0.50
+MARGIN_MIN     = 0.10
+TOPK_TO_LOG    = 2
 
 # GPU/CPU
 device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
 
 # ===================== LABELS =======================
-# We removed "non-drone" from the UI list (7 classes total).
-drone_labels = ["DJI", "FutabaT14", "FutabaT7", "Graupner", "Taranis", "Turnigy", "Noise"]
-# In the old 8-class checkpoint, "non-drone" was the last index (7).
-NON_DRONE_IDX_IN_OLD = 7
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+try:
+    from brand_kb import KAGGLE_LABELS as drone_labels, NUM_CLASSES
+except Exception:
+    from class_ontology import labels as _ontology_labels  # canonical ontology: do not maintain a local label array
+    drone_labels = _ontology_labels()
+    NUM_CLASSES = 7
 
 # ===================== MODEL ========================
-class EnhancedTemporalModel(nn.Module):
-    def __init__(self, num_classes: int):
+class DroneCNN(nn.Module):
+    """Must match train_v3.py architecture exactly."""
+    def __init__(self, num_classes=7):
         super().__init__()
-        self.cnn = nn.Sequential(
-            nn.Conv1d(2, 64, kernel_size=5, stride=1, padding=2), nn.ReLU(),
-            nn.Conv1d(64, 128, kernel_size=7, stride=2, padding=3), nn.ReLU(),
-            nn.Conv1d(128, 256, kernel_size=9, stride=2, padding=4), nn.ReLU(),
-            nn.AdaptiveMaxPool1d(64)
+        self.features = nn.Sequential(
+            nn.Conv1d(2, 32, 15, stride=2, padding=7), nn.BatchNorm1d(32), nn.ReLU(),
+            nn.Conv1d(32, 32, 11, padding=5), nn.BatchNorm1d(32), nn.ReLU(),
+            nn.MaxPool1d(2), nn.Dropout(0.1),
+            nn.Conv1d(32, 64, 11, stride=2, padding=5), nn.BatchNorm1d(64), nn.ReLU(),
+            nn.Conv1d(64, 64, 7, padding=3), nn.BatchNorm1d(64), nn.ReLU(),
+            nn.MaxPool1d(2), nn.Dropout(0.15),
+            nn.Conv1d(64, 128, 7, stride=2, padding=3), nn.BatchNorm1d(128), nn.ReLU(),
+            nn.Conv1d(128, 128, 5, padding=2), nn.BatchNorm1d(128), nn.ReLU(),
+            nn.MaxPool1d(2), nn.Dropout(0.2),
+            nn.Conv1d(128, 256, 5, stride=2, padding=2), nn.BatchNorm1d(256), nn.ReLU(),
+            nn.Conv1d(256, 256, 3, padding=1), nn.BatchNorm1d(256), nn.ReLU(),
         )
-        self.rnn = nn.GRU(input_size=256, hidden_size=256, num_layers=3, batch_first=True, dropout=0.3)
-        # Use batch_first=True to silence the nested_tensor warning and match our code
-        encoder_layer = nn.TransformerEncoderLayer(
-            d_model=256, nhead=4, dim_feedforward=1024, dropout=0.3, batch_first=True
+        self.pool = nn.AdaptiveAvgPool1d(1)
+        self.classifier = nn.Sequential(
+            nn.Flatten(),
+            nn.Linear(256, 128), nn.ReLU(), nn.Dropout(0.3),
+            nn.Linear(128, num_classes),
         )
-        self.transformer = nn.TransformerEncoder(encoder_layer, num_layers=3)
-        self.fc = nn.Sequential(
-            nn.Linear(256, 128), nn.ReLU(), nn.Dropout(0.4),
-            nn.Linear(128, num_classes)
-        )
+    def forward(self, x):
+        return self.classifier(self.pool(self.features(x)))
 
-    def forward(self, iq_signal):
-        # iq_signal: [B, 2, T]
-        x = self.cnn(iq_signal).permute(0, 2, 1)  # [B, L, 256]
-        x, _ = self.rnn(x)                        # [B, L, 256]
-        x = self.transformer(x)                   # [B, L, 256]
-        x = torch.mean(x, dim=1)                  # [B, 256]
-        return self.fc(x)                         # [B, C]
-
-# ================== SAFE UNPICKLING =================
-# Old pickle referenced custom classes; stub them and allow-list.
-class OptimizedTemporalModel(nn.Module):
-    def __init__(self, *a, **k): super().__init__()
-    def forward(self, *a, **k): raise NotImplementedError
-
-class AttentionLayer(nn.Module):
-    def __init__(self, *a, **k): super().__init__()
-    def forward(self, *a, **k): raise NotImplementedError
-
-from torch.nn.modules.container import Sequential, ModuleList
-from torch.nn.modules.conv import Conv1d, Conv2d
-from torch.nn.modules.activation import ReLU
-from torch.nn.modules.rnn import GRU, LSTM, RNN
-from torch.nn.modules.linear import Linear
-from torch.nn.modules.pooling import AdaptiveMaxPool1d, AdaptiveAvgPool1d
-from torch.nn.modules.dropout import Dropout
-from torch.nn.modules.transformer import TransformerEncoder, TransformerEncoderLayer
-from torch.nn.parameter import Parameter
-
-ALLOWLIST = [
-    OptimizedTemporalModel, AttentionLayer, EnhancedTemporalModel,
-    Sequential, ModuleList, Parameter,
-    Conv1d, Conv2d, ReLU, GRU, LSTM, RNN, Linear,
-    AdaptiveMaxPool1d, AdaptiveAvgPool1d, Dropout,
-    TransformerEncoder, TransformerEncoderLayer,
-    # common aliases PyTorch pickles sometimes store
-    nn.Conv1d, nn.ReLU, nn.GRU, nn.Linear, nn.AdaptiveMaxPool1d,
-    nn.Dropout, nn.TransformerEncoder, nn.TransformerEncoderLayer, nn.Sequential
-]
-tser.add_safe_globals(ALLOWLIST)
-
-def load_checkpoint_as_state_dict(path: str, map_location):
-    """
-    Loads either a state_dict or a full nn.Module from a possibly pickled checkpoint.
-    Always returns a state_dict.
-    """
-    # Try safest path first (weights_only=True)
-    try:
-        with tser.safe_globals(ALLOWLIST):
-            obj = torch.load(path, map_location=map_location, weights_only=True)
-    except TypeError:
-        # Older torch without weights_only kwarg
-        with tser.safe_globals(ALLOWLIST):
-            obj = torch.load(path, map_location=map_location)
-    except Exception:
-        # Fall back to non-weights-only inside allowlist
-        with tser.safe_globals(ALLOWLIST):
-            obj = torch.load(path, map_location=map_location, weights_only=False)
-
-    if isinstance(obj, nn.Module):
-        return obj.state_dict()
-    if isinstance(obj, dict) and any(isinstance(v, torch.Tensor) for v in obj.values()):
-        return obj
-    raise RuntimeError("Checkpoint is neither a Module nor a tensor state_dict.")
-
-# Build model with 8 outputs to match the checkpoint, then slice at inference.
-model = EnhancedTemporalModel(num_classes=8).to(device)
-state_dict = load_checkpoint_as_state_dict(MODEL_PATH, device)
-missing, unexpected = model.load_state_dict(state_dict, strict=False)
-print(f"[loader] Missing keys: {sorted(missing)}")
-print(f"[loader] Unexpected keys: {sorted(unexpected)}")
+model = DroneCNN(NUM_CLASSES).to(device)
+state_dict = torch.load(MODEL_PATH, map_location=device, weights_only=True)
+model.load_state_dict(state_dict, strict=True)
+print(f"[loader] Loaded {NUM_CLASSES}-class Kaggle-trained DroneCNN (strict=True)")
 model.eval()
 
-def drop_non_drone(logits: torch.Tensor, drop_idx: int = NON_DRONE_IDX_IN_OLD) -> torch.Tensor:
-    """Remove the 'non-drone' column from 8-logit output -> 7-logit output."""
-    # logits: [B, 8]  -> returns [B, 7]
-    if logits.shape[1] != 8:
-        return logits  # if you later swap to a true 7-class head, no-op
-    return torch.cat([logits[:, :drop_idx], logits[:, drop_idx+1:]], dim=1)
-
-# =================== RUNTIME SIZES ==================
-SAMPLES = int(SAMPLE_RATE * RECORD_SECS)   # complex samples (I+Q per sample)
-# Note: hackrf_transfer -n expects number of *complex* samples, not bytes.
+MODEL_N = 16384  # training sample length (Kaggle dataset)
 
 # ===================== UI/Plot ======================
 class PlotCanvas(FigureCanvas):
@@ -204,6 +139,7 @@ class PlotCanvas(FigureCanvas):
 class SignalScanner(QtCore.QThread):
     signal_detected = QtCore.pyqtSignal(np.ndarray, float)
     status_update   = QtCore.pyqtSignal(str)
+    track_update    = QtCore.pyqtSignal(dict)
 
     def __init__(self, canvas, start_freq=DEFAULT_START_FREQ, end_freq=DEFAULT_END_FREQ):
         super().__init__()
@@ -213,17 +149,38 @@ class SignalScanner(QtCore.QThread):
         self.last_freq_displayed = None
         self.start_freq = start_freq
         self.end_freq = end_freq
+        self.tracks = {}
+
+    def classify(self, iq):
+        """Run model on IQ buffer; returns (label, p1, p2) or (None, 0, 0)."""
+        re = iq.real[:MODEL_N]
+        im = iq.imag[:MODEL_N]
+        if re.size < 1024:
+            return None, 0.0, 0.0
+        tensor = torch.tensor(np.stack((re, im)), dtype=torch.float32).unsqueeze(0).to(device)
+        with torch.no_grad():
+            probs = F.softmax(model(tensor), dim=1)[0]
+        topk_prob, topk_idx = torch.topk(probs, k=min(TOPK_TO_LOG, probs.shape[0]), dim=0)
+        p1 = float(topk_prob[0].item())
+        c1 = int(topk_idx[0].item())
+        p2 = float(topk_prob[1].item()) if topk_prob.size(0) > 1 else 0.0
+        if p1 >= CONFIDENCE_MIN and (p1 - p2) >= MARGIN_MIN:
+            return drone_labels[c1], p1, p2
+        return None, p1, p2
 
     def run(self):
         self.running = True
         current_freq = self.start_freq
 
-        with open(CSV_LOG_FILE, 'w', newline='') as log_file:
+        with open(CSV_LOG_FILE, 'w', newline='') as log_file, \
+             open(TRACK_LOG_FILE, 'w', newline='') as track_file:
             writer = csv.writer(log_file)
             writer.writerow([
                 "Timestamp","Frequency (Hz)","Power (dB)","Detected",
                 "PredClassIdx","PredLabel","Top1Prob","Top2Prob"
             ])
+            twriter = csv.writer(track_file)
+            twriter.writerow(["Timestamp","Frequency (Hz)","Label","Hits","FirstSeen","LastSeen","Power (dB)"])
 
             while self.running:
                 if self.paused:
@@ -249,39 +206,24 @@ class SignalScanner(QtCore.QThread):
                 p2 = 0.0
 
                 if detected and freq != self.last_freq_displayed:
-                    with torch.no_grad():
-                        # Cap to 1,048,576 samples for consistent model input
-                        re = iq.real[:1048576]
-                        im = iq.imag[:1048576]
-                        if re.size == 0 or im.size == 0:
-                            # fall through to logging
-                            pass
-                        else:
-                            tensor = torch.tensor(
-                                np.stack((re, im)), dtype=torch.float32
-                            ).unsqueeze(0).to(device)
+                    label, p1, p2 = self.classify(iq)
+                    if label:
+                        predicted_class = drone_labels.index(label)
+                    else:
+                        label = "Uncertain/Unknown"
 
-                            logits8 = model(tensor)            # [B, 8] from checkpoint head
-                            logits7 = drop_non_drone(logits8)  # [B, 7]; remove 'non-drone'
+                    if label and label != "Noise":
+                        trk = self.tracks.get(freq)
+                        if trk is None:
+                            trk = {"label": label, "first_seen": timestamp,
+                                   "last_seen": timestamp, "hits": 0, "power_db": power}
+                            self.tracks[freq] = trk
+                        trk["label"] = label
+                        trk["last_seen"] = timestamp
+                        trk["hits"] += 1
+                        trk["power_db"] = power
+                        self.track_update.emit({"freq": freq, **trk})
 
-                            probs = F.softmax(logits7, dim=1)           # [B, 7]
-                            topk_prob, topk_idx = torch.topk(
-                                probs, k=min(TOPK_TO_LOG, probs.shape[1]), dim=1
-                            )
-
-                            p1 = float(topk_prob[0, 0].item())
-                            c1 = int(topk_idx[0, 0].item())
-                            p2 = float(topk_prob[0, 1].item()) if topk_prob.size(1) > 1 else 0.0
-
-                            # Gate: only "confirm" if confident and well-separated from #2
-                            if p1 >= CONFIDENCE_MIN and (p1 - p2) >= MARGIN_MIN:
-                                predicted_class = c1
-                                label = drone_labels[c1]
-                            else:
-                                predicted_class = -1
-                                label = "Uncertain/Unknown"
-
-                    # UI update
                     self.status_update.emit(
                         f"Signal @ {freq/1e6:.2f} MHz | Power: {power:.2f} dB | "
                         f"Class: {label} | p1={p1:.2f} p2={p2:.2f}"
@@ -297,7 +239,6 @@ class SignalScanner(QtCore.QThread):
                 log_file.flush()
 
     def record_iq(self, freq_hz):
-        # -n expects the number of complex samples (I+Q as one sample)
         samples = int(SAMPLE_RATE * RECORD_SECS)
         cmd = [
             "hackrf_transfer",
@@ -307,8 +248,10 @@ class SignalScanner(QtCore.QThread):
             "-g", str(GAIN),
             "-n", str(samples)
         ]
-
-        subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        try:
+            subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except (FileNotFoundError, OSError):
+            return None
         if not os.path.exists(TMP_FILE):
             return None
         raw = np.fromfile(TMP_FILE, dtype=np.int8)
@@ -332,7 +275,7 @@ class SignalScanner(QtCore.QThread):
 class MainWindow(QtWidgets.QMainWindow):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("Live IQ Signal Scanner (with Classification & Confidence Gate)")
+        self.setWindowTitle("DroneDetect v3 — Multi-Brand RF Scanner (Kaggle-trained)")
         self.setGeometry(100, 100, 1400, 700)
 
         self.canvas = PlotCanvas(self)
@@ -344,15 +287,21 @@ class MainWindow(QtWidgets.QMainWindow):
         self.pause_btn.setCheckable(True)
         self.freq_input = QtWidgets.QLineEdit()
         self.freq_input.setPlaceholderText("Enter range (e.g. 100m-400m or 2.4g-2.5g)")
+        self.intercede_btn = QtWidgets.QPushButton("Intercede")
+        self.intercede_btn.setEnabled(False)
+        self.track_label = QtWidgets.QLabel("Tracks: 0")
 
         self.start_btn.clicked.connect(self.start_scan)
         self.pause_btn.clicked.connect(self.toggle_pause)
+        self.intercede_btn.clicked.connect(self.intercede)
 
         toolbar = self.addToolBar("Controls")
         toolbar.addWidget(self.freq_input)
         toolbar.addWidget(self.status_label)
         toolbar.addWidget(self.start_btn)
         toolbar.addWidget(self.pause_btn)
+        toolbar.addWidget(self.intercede_btn)
+        toolbar.addWidget(self.track_label)
 
         self.thread = None
 
@@ -383,7 +332,34 @@ class MainWindow(QtWidgets.QMainWindow):
         start, end = self.parse_freq_range()
         self.thread = SignalScanner(self.canvas, start_freq=start, end_freq=end)
         self.thread.status_update.connect(self.status_label.setText)
+        self.thread.track_update.connect(self.on_track)
         self.thread.start()
+
+    def on_track(self, trk):
+        n = len(self.thread.tracks) if self.thread else 0
+        self.track_label.setText(f"Tracks: {n} | Last: {trk['label']} @ {trk['freq']/1e6:.1f} MHz (hits={trk['hits']})")
+        self.intercede_btn.setEnabled(True)
+
+    def intercede(self):
+        if not self.thread or not self.thread.tracks:
+            return
+        trk = max(self.thread.tracks.values(), key=lambda t: t["power_db"])
+        freq = trk["freq"]
+        msg = (f"[intercede] {datetime.now(timezone.utc).isoformat()} "
+               f"target={trk['label']} freq={freq/1e6:.2f} MHz power={trk['power_db']:.1f} dB hits={trk['hits']}")
+        print(msg, flush=True)
+        with open("intercede_log.txt", "a") as f:
+            f.write(msg + "\n")
+        try:
+            noise = np.random.randint(-127, 128, 2 * int(SAMPLE_RATE * 0.5), dtype=np.int8)
+            noise.tofile("jam_burst.raw")
+            subprocess.run([
+                "hackrf_transfer", "-t", "jam_burst.raw",
+                "-f", str(int(freq)), "-s", str(int(SAMPLE_RATE)), "-g", str(GAIN)
+            ], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
+            self.status_label.setText(f"Interceded: jam burst @ {freq/1e6:.2f} MHz ({trk['label']})")
+        except (FileNotFoundError, OSError, subprocess.TimeoutExpired):
+            self.status_label.setText(f"Intercede logged (no TX hw): {trk['label']} @ {freq/1e6:.2f} MHz")
 
     def toggle_pause(self):
         if self.thread:

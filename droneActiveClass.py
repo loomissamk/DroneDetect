@@ -18,6 +18,9 @@ model.eval()
 # Define confidence threshold
 CONFIDENCE_THRESHOLD = 0.8
 
+# 7-class label order (matches training)
+LABELS = ["DJI", "FutabaT14", "FutabaT7", "Graupner", "Taranis", "Turnigy", "Noise"]
+
 def ensure_iq_format(signal):
     """
     Converts the input signal into I/Q format if necessary.
@@ -38,12 +41,7 @@ def ensure_iq_format(signal):
         print("[INFO] Converting amplitude-only signal to synthetic I/Q")
         return np.stack([signal, np.zeros_like(signal)])
 
-    # Case 3: If stereo audio, assume Left = I, Right = Q
-    elif signal.shape[0] == 2:
-        print("[INFO] Converting stereo audio into I/Q format")
-        return signal
-    
-    # Case 4: If a non-IQ format is detected, attempt transformation
+    # Case 3: If a non-IQ format is detected, attempt transformation
     elif len(signal.shape) == 2 and signal.shape[1] == 2:
         print("[INFO] Converting 2-column signal into I/Q format")
         return signal.T  # Flip dimensions if needed
@@ -70,14 +68,15 @@ def predict_signal(signal):
             probabilities = F.softmax(output, dim=1).cpu().numpy()[0]
 
         # Get the best prediction
-        best_class = np.argmax(probabilities)
-        best_confidence = probabilities[best_class]
+        best_idx = int(np.argmax(probabilities))
+        best_confidence = probabilities[best_idx]
+        best_label = LABELS[best_idx] if best_idx < len(LABELS) else f"class_{best_idx}"
 
         # Confidence filtering
         if best_confidence < CONFIDENCE_THRESHOLD:
             return "Unknown", best_confidence
 
-        return best_class, best_confidence
+        return best_label, best_confidence
 
     except Exception as e:
         print(f"[ERROR] Failed to process signal: {e}")

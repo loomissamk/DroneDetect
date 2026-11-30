@@ -1,0 +1,37 @@
+device: cpu
+loading dataset (25GB)...
+loaded in 4.0s: torch.Size([98705, 2, 16384]), torch.Size([98705])
+class counts: {0: 2194, 1: 6938, 2: 3661, 3: 6481, 5: 16546, 6: 10333, 4: 52552}
+snr range: -20..30
+after cap: 30855 samples (max 5000/class)
+train: 27770, val: 3085
+class weights: {'DJI': 0.0005060728872194886, 'FutabaT14': 0.00022222222469281405, 'FutabaT7': 0.0003043213509954512, 'Graupner': 0.00022301515855360776, 'Noise': 0.0002232641272712499, 'Taranis': 0.0002212878898717463, 'Turnigy': 0.00022094564337749034}
+model params: 599,815
+epoch  1/20 | loss=1.2023 train=0.5717 val=0.3990 lr=0.000298 t=199s
+  val per-class: DJI=0.58 FutabaT14=0.15 FutabaT7=0.15 Graupner=0.97 Noise=0.07 Taranis=0.49 Turnigy=0.42
+  *** best saved (val=0.3990)
+epoch  2/20 | loss=0.8454 train=0.7070 val=0.6554 lr=0.000293 t=210s
+  val per-class: DJI=0.48 FutabaT14=0.66 FutabaT7=0.61 Graupner=0.69 Noise=0.26 Taranis=0.91 Turnigy=0.91
+  *** best saved (val=0.6554)
+epoch  3/20 | loss=0.7576 train=0.7435 val=0.6250 lr=0.000284 t=203s
+  val per-class: DJI=0.54 FutabaT14=0.66 FutabaT7=0.77 Graupner=0.96 Noise=0.19 Taranis=0.70 Turnigy=0.56
+epoch  4/20 | loss=0.6932 train=0.7644 val=0.6194 lr=0.000271 t=199s
+  val per-class: DJI=0.61 FutabaT14=0.62 FutabaT7=0.64 Graupner=0.66 Noise=0.21 Taranis=0.99 Turnigy=0.65
+epoch  5/20 | loss=0.6526 train=0.7792 val=0.5316 lr=0.000256 t=229s
+  val per-class: DJI=0.50 FutabaT14=0.50 FutabaT7=0.51 Graupner=0.99 Noise=0.12 Taranis=0.67 Turnigy=0.41
+epoch  6/20 | loss=0.6281 train=0.7870 val=0.7721 lr=0.000238 t=190s
+  val per-class: DJI=0.60 FutabaT14=0.68 FutabaT7=0.71 Graupner=0.76 Noise=0.94 Taranis=0.85 Turnigy=0.74
+  *** best saved (val=0.7721)
+epoch  7/20 | loss=0.5839 train=0.8021 val=0.7232 lr=0.000218 t=188s
+  val per-class: DJI=0.59 FutabaT14=0.67 FutabaT7=0.85 Graupner=0.77 Noise=0.71 Taranis=0.77 Turnigy=0.65
+epoch  8/20 | loss=0.5707 train=0.8086 val=0.7433 lr=0.000196 t=182s
+  val per-class: DJI=0.62 FutabaT14=0.78 FutabaT7=0.91 Graupner=0.74 Noise=0.50 Taranis=0.96 Turnigy=0.68
+epoch  9/20 | loss=0.5412 train=0.8163 val=0.6846 lr=0.000173 t=181s
+  val per-class: DJI=0.67 FutabaT14=0.72 FutabaT7=0.98 Graupner=0.82 Noise=0.21 Taranis=0.83 Turnigy=0.64
+epoch 10/20 | loss=0.5222 train=0.8227 val=0.6571 lr=0.000150 t=189s
+  val per-class: DJI=0.67 FutabaT14=0.65 FutabaT7=0.91 Graupner=0.96 Noise=0.16 Taranis=0.77 Turnigy=0.57
+epoch 11/20 | loss=0.5001 train=0.8299 val=0.6237 lr=0.000127 t=188s
+  val per-class: DJI=0.60 FutabaT14=0.63 FutabaT7=0.67 Graupner=0.99 Noise=0.17 Taranis=0.78 Turnigy=0.54
+  early stop (patience=5)
+
+DONE. best_val_acc=0.7721 -> /home/bat/DroneDetect-work/best_model_v3.pt

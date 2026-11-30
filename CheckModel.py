@@ -18,7 +18,8 @@ MODEL_PATH = "best_model.pt"
 DEVICE = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
 
 # Labels: 7 classes (non-drone removed)
-drone_labels = ["DJI", "FutabaT14", "FutabaT7", "Graupner", "Taranis", "Turnigy", "Noise"]
+from class_ontology import labels as _ontology_labels  # canonical ontology: do not maintain a local label array
+drone_labels = _ontology_labels()
 
 # ---- Stubs for old pickled classes ----
 class OptimizedTemporalModel(nn.Module):

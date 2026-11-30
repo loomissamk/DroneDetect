@@ -1,0 +1,13 @@
+data/
+*.zip
+*.npy
+*.pt
+*.bak-*
+_dbg*.py
+_diag*.py
+_inspect*.py
+_kaggle*.py
+_patch*.py
+_pull_data.py
+_test_all_models.py
+_verify_model.py
